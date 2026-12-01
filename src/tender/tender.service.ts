@@ -401,4 +401,26 @@ export class TenderService {
     this.tenderGateway.emitToAll('tender_status_updated', dto.id_tender);
     return result;
   }
+
+  /**
+   * Зміна кількості авто в тендері (процедури tender_car_add / tender_car_cancel).
+   * Вхід: { id_tender, car_count } — car_count це дельта (на скільки авто
+   * додати чи відняти), а не нова загальна кількість.
+   * Процедури повертають лише id запису журналу, тому для сокета беремо
+   * id_tender із вхідних даних.
+   */
+  public async tenderCarChange(
+    action: 'add' | 'cancel',
+    dto: { id_tender: number; car_count: number },
+  ) {
+    const result = await this.dbservice.callProcedure(
+      action === 'add' ? 'tender_car_add' : 'tender_car_cancel',
+      { id_tender: dto.id_tender, car_count: dto.car_count },
+      {},
+    );
+
+    // Оновлюємо тендер в усіх клієнтів (менеджери й перевізники).
+    this.tenderGateway.emitToAll('tender_status_updated', dto.id_tender);
+    return result;
+  }
 }

@@ -115,6 +115,16 @@ export class TenderController {
     return this.tenderService.tenderProlongation(dto);
   }
 
+  @Post('car-add')
+  tenderCarAdd(@Body() dto: any) {
+    return this.tenderService.tenderCarChange('add', dto);
+  }
+
+  @Post('car-cancel')
+  tenderCarCancel(@Body() dto: any) {
+    return this.tenderService.tenderCarChange('cancel', dto);
+  }
+
   @Post(':id/notify-results')
   sendResultNotification(@Param('id') id: string) {
     return this.tenderService.sendResultNotification(id);
