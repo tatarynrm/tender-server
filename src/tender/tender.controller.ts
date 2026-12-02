@@ -12,12 +12,20 @@ import {
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { TenderService } from './tender.service';
 import { Authorization } from 'src/auth/decorators/auth.decorator';
+import { Public } from 'src/auth/decorators/public.decorator';
 // import { TenderSaveDto } from './interfaces/tender-save.interface';
 
 @Authorization()
 @Controller('tender')
 export class TenderController {
   constructor(private readonly tenderService: TenderService) { }
+
+  // Публічні лічильники для головної сторінки (без авторизації).
+  @Public()
+  @Get('public-stats')
+  getPublicStats() {
+    return this.tenderService.getPublicStats();
+  }
 
   // Тендер CRM
   @Get('list')

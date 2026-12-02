@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Pool } from 'pg';
 import { DatabaseService } from 'src/database/database.service';
 import { FilesService } from 'src/files/files.service';
 // import { TenderSaveDto } from './interfaces/tender-save.interface';
@@ -17,7 +18,54 @@ export class TenderService {
     private readonly tenderGateway: TenderGateway,
     private readonly loadGateway: LoadGateway,
     private readonly filesService: FilesService, // Added this line
+    @Inject('PG_POOL') private readonly pool: Pool,
   ) {}
+
+  private readonly logger = new Logger(TenderService.name);
+
+  // Кеш публічної статистики для лендінгу (щоб анонімні запити не били в БД).
+  private publicStatsCache: {
+    at: number;
+    data: { active: number; total: number };
+  } | null = null;
+
+  /**
+   * Публічні лічильники для головної сторінки (без авторизації):
+   *  - active — тендери в статусі ACTIVE зараз;
+   *  - total  — усі тендери за весь час, крім чернеток.
+   * Лише читання (SELECT count), кеш 60 с. Процедури під це немає:
+   * tender_statistic не віддає загальну кількість і залежить від authObject.
+   */
+  public async getPublicStats() {
+    const TTL_MS = 60_000;
+    if (this.publicStatsCache && Date.now() - this.publicStatsCache.at < TTL_MS) {
+      return this.publicStatsCache.data;
+    }
+    try {
+      const { rows } = await this.pool.query(`
+        SELECT
+          (SELECT count(DISTINCT l.id_tender)
+             FROM tender_lst l
+            WHERE l.ids_status = 'ACTIVE')::int AS active,
+          (SELECT count(*)
+             FROM tender t
+            WHERE EXISTS (SELECT 1 FROM tender_lst l
+                           WHERE l.id_tender = t.id
+                             AND l.ids_status <> 'DRAFT'))::int AS total
+      `);
+      const data = {
+        active: Number(rows[0]?.active) || 0,
+        total: Number(rows[0]?.total) || 0,
+      };
+      this.publicStatsCache = { at: Date.now(), data };
+      return data;
+    } catch (error: any) {
+      this.logger.warn(`public-stats недоступна: ${error?.message}`);
+      // Віддаємо останнє відоме значення, якщо є
+      if (this.publicStatsCache) return this.publicStatsCache.data;
+      throw error;
+    }
+  }
 
   /**
    * Скільки тендерів проведено з цим замовником + його Oracle-код (migrate_id)
