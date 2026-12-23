@@ -8,6 +8,15 @@ import * as xlsx from 'xlsx';
 import * as fs from 'fs';
 import * as path from 'path';
 
+// Вбудовані в лист фото (inline, через cid:) лежать окремо від вкладень,
+// щоб логіка вкладень (uploads/mailings/:id) їх не чіпала.
+const INLINE_ROOT = path.join(process.cwd(), 'uploads', 'mailings-inline');
+const CID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+const INLINE_NAME_RE = /^([A-Za-z0-9_-]{6,64})\.(png|jpe?g|gif|webp)$/i;
+const INLINE_MAX_BYTES = 5 * 1024 * 1024; // одне фото
+const INLINE_TOTAL_MAX_BYTES = 15 * 1024 * 1024; // усі фото листа разом
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export interface MailingJobState {
   status: 'RUNNING' | 'PAUSED' | 'COMPLETED';
   emailTitle: string;
@@ -372,6 +381,7 @@ export class MailingService implements OnModuleInit {
     } catch (fsErr) {
       console.error('Failed to clean up attachments on delete:', fsErr.message);
     }
+    this.removeInlineDir(id);
 
     this.runningJobs.delete(id);
 
@@ -412,6 +422,7 @@ export class MailingService implements OnModuleInit {
       } catch (fsErr) {
         console.error(`Failed to clean up attachments on delete for id ${id}:`, fsErr.message);
       }
+      this.removeInlineDir(id);
       this.runningJobs.delete(id);
     }
 
@@ -497,6 +508,7 @@ export class MailingService implements OnModuleInit {
     emailContent: string,
     templateIds = 'plain',
     files?: Express.Multer.File[],
+    inlineImages?: Express.Multer.File[],
   ) {
     if (!emailTitle) {
       throw new BadRequestException('Тема листа обов’язкова');
@@ -512,6 +524,9 @@ export class MailingService implements OnModuleInit {
     if (details.stats.pending === 0 && details.stats.processing === 0) {
       throw new BadRequestException('Усі листи для цієї розсилки вже надіслано');
     }
+
+    // Фото всередині листа (cid:) — зберігаємо й перевіряємо до старту
+    this.saveInlineImages(id, emailContent, inlineImages);
 
     // Save title, content, and templateIds to database
     await this.dbservice.query(
@@ -645,12 +660,184 @@ export class MailingService implements OnModuleInit {
     }
   }
 
+  // ─── Вбудовані фото (inline images) ─────────────────────────────────────
+
+  private inlineDir(mailingId: number) {
+    return path.join(INLINE_ROOT, String(mailingId));
+  }
+
+  /** Унікальні cid, на які посилається HTML листа (src="cid:xxx"). */
+  extractCids(content: string): string[] {
+    const set = new Set<string>();
+    const re = /cid:([A-Za-z0-9_-]{6,64})/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content || ''))) set.add(m[1]);
+    return [...set];
+  }
+
+  /**
+   * Зберігає нові фото листа, прибирає ті, на які лист більше не посилається,
+   * і перевіряє, що всі фото з листа є на диску.
+   */
+  saveInlineImages(
+    mailingId: number,
+    content: string,
+    images?: Express.Multer.File[],
+  ) {
+    const dir = this.inlineDir(mailingId);
+    const referenced = new Set(this.extractCids(content));
+
+    if (images?.length) {
+      for (const img of images) {
+        const m = INLINE_NAME_RE.exec(img.originalname || '');
+        if (!m || !img.mimetype?.startsWith('image/')) {
+          throw new BadRequestException(
+            `Недопустимий файл фото: ${img.originalname}`,
+          );
+        }
+        if (img.size > INLINE_MAX_BYTES) {
+          throw new BadRequestException(
+            `Фото ${img.originalname} більше 5 МБ — зменште його розмір`,
+          );
+        }
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      for (const img of images) {
+        const cid = INLINE_NAME_RE.exec(img.originalname)![1];
+        // одне фото — один файл: прибираємо старий з іншим розширенням
+        for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+          if (INLINE_NAME_RE.exec(f)?.[1] === cid) fs.unlinkSync(path.join(dir, f));
+        }
+        fs.writeFileSync(path.join(dir, img.originalname), img.buffer);
+      }
+    }
+
+    // Прибираємо фото, яких у листі вже немає, і рахуємо загальний розмір
+    const onDisk = new Set<string>();
+    let total = 0;
+    if (fs.existsSync(dir)) {
+      for (const f of fs.readdirSync(dir)) {
+        const cid = INLINE_NAME_RE.exec(f)?.[1];
+        const full = path.join(dir, f);
+        if (!cid || !referenced.has(cid)) {
+          try {
+            fs.unlinkSync(full);
+          } catch {}
+          continue;
+        }
+        onDisk.add(cid);
+        total += fs.statSync(full).size;
+      }
+    }
+
+    const missing = [...referenced].filter((c) => !onDisk.has(c));
+    if (missing.length) {
+      throw new BadRequestException(
+        'Деякі фото з листа не завантажені на сервер — вставте їх ще раз',
+      );
+    }
+    if (total > INLINE_TOTAL_MAX_BYTES) {
+      throw new BadRequestException(
+        'Сумарний розмір фото в листі більше 15 МБ — зменште кількість чи розмір фото',
+      );
+    }
+  }
+
+  /** Вкладення nodemailer для фото, на які посилається лист (inline, з cid). */
+  getInlineAttachments(mailingId: number, content: string) {
+    const dir = this.inlineDir(mailingId);
+    if (!fs.existsSync(dir)) return [];
+    const referenced = new Set(this.extractCids(content));
+    return fs
+      .readdirSync(dir)
+      .map((f) => ({ f, cid: INLINE_NAME_RE.exec(f)?.[1] }))
+      .filter((x) => x.cid && referenced.has(x.cid))
+      .map(({ f, cid }) => ({
+        filename: f,
+        path: path.join(dir, f),
+        cid,
+        contentDisposition: 'inline' as const,
+      }));
+  }
+
+  /** Шлях до фото листа — для показу в редакторі адмінки. */
+  getInlineImagePath(mailingId: number, cid: string) {
+    if (!CID_RE.test(cid)) throw new BadRequestException('Невірний ідентифікатор фото');
+    const dir = this.inlineDir(mailingId);
+    const file = fs.existsSync(dir)
+      ? fs.readdirSync(dir).find((f) => INLINE_NAME_RE.exec(f)?.[1] === cid)
+      : undefined;
+    if (!file) throw new NotFoundException('Фото не знайдено');
+    return path.join(dir, file);
+  }
+
+  /** Звичайні вкладення розсилки з диска (лише файли, без папок). */
+  getDiskAttachments(mailingId: number) {
+    const dir = path.join(process.cwd(), 'uploads', 'mailings', String(mailingId));
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((name) => fs.statSync(path.join(dir, name)).isFile())
+      .map((name) => ({ filename: name, path: path.join(dir, name) }));
+  }
+
+  removeInlineDir(mailingId: number) {
+    try {
+      const dir = this.inlineDir(mailingId);
+      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      console.error('Failed to clean up inline images:', e.message);
+    }
+  }
+
+  /**
+   * Тестовий лист на одну адресу — той самий вигляд, що й у розсилці,
+   * але статус і адреси розсилки не змінюються.
+   */
+  async sendTestEmail(
+    id: number,
+    testEmail: string,
+    emailTitle: string,
+    emailContent: string,
+    templateIds = 'plain',
+    files?: Express.Multer.File[],
+    inlineImages?: Express.Multer.File[],
+  ) {
+    const to = (testEmail || '').trim();
+    if (!EMAIL_RE.test(to)) throw new BadRequestException('Вкажіть коректний email для тесту');
+    if (!emailTitle) throw new BadRequestException('Тема листа обов’язкова');
+    if (!emailContent) throw new BadRequestException('Текст повідомлення обов’язковий');
+
+    await this.getMailingDetails(id); // перевірка, що розсилка існує
+    this.saveInlineImages(id, emailContent, inlineImages);
+
+    const regular = files?.length
+      ? files.map((f) => ({ filename: f.originalname, content: f.buffer }))
+      : this.getDiskAttachments(id);
+
+    const html = this.compileTemplate(templateIds || 'plain', emailContent, emailTitle);
+    const from = `"ICT TENDER" <${process.env.ICT_MAIL_SUPPORT_LOGIN}>`;
+    await this.mailService.sendMail(
+      to,
+      `[ТЕСТ] ${emailTitle}`,
+      html,
+      [...regular, ...this.getInlineAttachments(id, emailContent)],
+      'support',
+      from,
+    );
+    return { status: 'ok', message: `Тестовий лист надіслано на ${to}` };
+  }
+
   /**
    * Compiles HTML template with given content and title
    */
   compileTemplate(templateIds: string, content: string, title: string): string {
     const year = new Date().getFullYear();
     switch (templateIds) {
+      // «Лише фото»: без шапки, відступів і футера — фото на всю ширину листа.
+      // Тема листа йде лише в subject. Таблична верстка — для Outlook.
+      case 'photo':
+        return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>img{max-width:100%!important;height:auto!important;}</style></head><body style="margin:0;padding:0;background-color:#ffffff;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#ffffff;"><tr><td align="center" style="padding:0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:680px;width:100%;"><tr><td style="padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:15px;line-height:1.6;color:#0f172a;">${content}</td></tr></table></td></tr></table></body></html>`;
       case 'adaptive':
         return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><style>:root { color-scheme: light dark; } @media (prefers-color-scheme: dark) { body, .container { background-color: #0f172a !important; color: #f8fafc !important; } .container { border-color: #334155 !important; } h1, h2, p, span, div { color: #f8fafc !important; } hr { border-top-color: #334155 !important; } .footer p { color: #94a3b8 !important; } }</style></head><body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; background-color: #f1f5f9; margin: 0; padding: 20px;"><div class="container" style="max-width: 600px; margin: 0 auto; background-color: #ffffff; padding: 25px; border-radius: 12px; border: 1px solid #e2e8f0; line-height: 1.6;"><h2 style="margin-top: 0;">${title}</h2>${content}<hr style="border: 0; border-top: 1px solid #e2e8f0; margin-top: 25px; margin-bottom: 20px;"><div class="footer"><p style="font-size: 11px; color: #64748b; text-align: center; margin: 0;">© ${year} Група компаній ІСТ-Захід. Усі права захищено.</p></div></div></body></html>`;
       case 'plain':

@@ -4,8 +4,6 @@ import { Inject, forwardRef, Logger } from '@nestjs/common';
 import { DatabaseService } from 'src/database/database.service';
 import { MailService } from 'src/libs/common/mail/mail.service';
 import { MailingService } from '../mailing.service';
-import * as fs from 'fs';
-import * as path from 'path';
 
 @Processor('email-mailing', {
   concurrency: 1,
@@ -49,16 +47,13 @@ export class MailingProcessor extends WorkerHost {
     const compiledHtml = this.mailingService.compileTemplate(templateIds || 'plain', content, title);
 
     // 3. Scan disk for campaign attachments to send
+    //    + фото всередині листа (inline, cid:) з окремої папки
     let attachments: any[] = [];
     try {
-      const dirPath = path.join(process.cwd(), 'uploads', 'mailings', String(mailingId));
-      if (fs.existsSync(dirPath)) {
-        const fileNames = fs.readdirSync(dirPath);
-        attachments = fileNames.map(name => ({
-          filename: name,
-          path: path.join(dirPath, name),
-        }));
-      }
+      attachments = [
+        ...this.mailingService.getDiskAttachments(mailingId),
+        ...this.mailingService.getInlineAttachments(mailingId, content),
+      ];
     } catch (fsErr) {
       this.logger.error(`Failed to load attachments from disk: ${fsErr.message}`);
     }

@@ -1,5 +1,6 @@
-import { Controller, Post, Param, Body, Get, Query, UseInterceptors, UploadedFile, UploadedFiles, Delete, UseGuards } from '@nestjs/common';
-import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
+import { Controller, Post, Param, Body, Get, Query, UseInterceptors, UploadedFile, UploadedFiles, Delete, UseGuards, Res } from '@nestjs/common';
+import { FileInterceptor, FileFieldsInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { LoadGateway } from 'src/crm/load/load.gateway';
 import { UserService } from 'src/user/user.service';
 import { TelegramService } from 'src/telegram/telegram.service';
@@ -84,22 +85,77 @@ export class AdminController {
     return this.mailingService.getMailingDetails(Number(id), pageNum, limitNum, search || '');
   }
 
+  // files — звичайні вкладення; inlineImages — фото всередині листа
+  // (ім'я файлу = <cid>.<ext>, у HTML на нього посилається src="cid:<cid>").
   @Post('mailing/:id/start')
-  @UseInterceptors(FilesInterceptor('files'))
+  @UseInterceptors(
+    FileFieldsInterceptor([
+      { name: 'files', maxCount: 20 },
+      { name: 'inlineImages', maxCount: 30 },
+    ]),
+  )
   async startMailing(
     @Param('id') id: string,
     @Body('emailTitle') emailTitle: string,
     @Body('emailContent') emailContent: string,
     @Body('templateId') templateId: string,
-    @UploadedFiles() files?: Express.Multer.File[],
+    @UploadedFiles()
+    uploads?: {
+      files?: Express.Multer.File[];
+      inlineImages?: Express.Multer.File[];
+    },
   ) {
     return this.mailingService.startMailing(
       Number(id),
       emailTitle,
       emailContent,
       templateId,
-      files,
+      uploads?.files,
+      uploads?.inlineImages,
     );
+  }
+
+  // Тестовий лист на одну адресу (статус розсилки не змінюється)
+  @Post('mailing/:id/test')
+  @UseInterceptors(
+    FileFieldsInterceptor([
+      { name: 'files', maxCount: 20 },
+      { name: 'inlineImages', maxCount: 30 },
+    ]),
+  )
+  async sendTestMailing(
+    @Param('id') id: string,
+    @Body('testEmail') testEmail: string,
+    @Body('emailTitle') emailTitle: string,
+    @Body('emailContent') emailContent: string,
+    @Body('templateId') templateId: string,
+    @UploadedFiles()
+    uploads?: {
+      files?: Express.Multer.File[];
+      inlineImages?: Express.Multer.File[];
+    },
+  ) {
+    return this.mailingService.sendTestEmail(
+      Number(id),
+      testEmail,
+      emailTitle,
+      emailContent,
+      templateId,
+      uploads?.files,
+      uploads?.inlineImages,
+    );
+  }
+
+  // Фото листа для показу в редакторі адмінки
+  @Get('mailing/:id/inline/:cid')
+  async getMailingInlineImage(
+    @Param('id') id: string,
+    @Param('cid') cid: string,
+    @Res() res: Response,
+  ) {
+    const filePath = this.mailingService.getInlineImagePath(Number(id), cid);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.sendFile(filePath);
   }
 
   @Post('mailing/:id/pause')
